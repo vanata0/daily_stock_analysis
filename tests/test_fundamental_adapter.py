@@ -18,8 +18,6 @@ from data_provider.fundamental_adapter import (
     _build_dividend_payload,
     _extract_latest_row,
     _parse_dividend_plan_to_per_share,
-    _prefixed_symbol,
-    _recent_report_periods,
 )
 
 
@@ -108,7 +106,7 @@ class TestFundamentalAdapter(unittest.TestCase):
             "stock_fhps_detail_em": (dividend_df, "stock_fhps_detail_em", []),
         }
 
-        def fake_call_df_candidates(candidates):
+        def fake_call_df_candidates(candidates, **kwargs):
             return responses.get(candidates[0][0], (None, None, []))
 
         with patch.object(
@@ -174,25 +172,6 @@ class TestFundamentalAdapter(unittest.TestCase):
         self.assertAlmostEqual(payload.get("ttm_cash_dividend_per_share"), 0.3, places=6)
 
 
-class TestReportPeriodHelpers(unittest.TestCase):
-    def test_recent_report_periods_returns_reached_quarter_ends_newest_first(self) -> None:
-        self.assertEqual(
-            _recent_report_periods(count=4, now=datetime(2026, 7, 28)),
-            ["20260630", "20260331", "20251231", "20250930"],
-        )
-
-    def test_recent_report_periods_excludes_future_quarter_ends(self) -> None:
-        # 3 月 1 日时当年 Q1 尚未结束，最近的已到达报告期是上一年年报。
-        periods = _recent_report_periods(count=2, now=datetime(2026, 3, 1))
-        self.assertEqual(periods, ["20251231", "20250930"])
-
-    def test_prefixed_symbol_covers_exchanges(self) -> None:
-        self.assertEqual(_prefixed_symbol("600519"), "sh600519")
-        self.assertEqual(_prefixed_symbol("000001"), "sz000001")
-        self.assertEqual(_prefixed_symbol("830799"), "bj830799")
-        self.assertEqual(_prefixed_symbol("sh600519"), "sh600519")
-
-
 class TestFundamentalBundleEarningsFallback(unittest.TestCase):
     """业绩预告/快报是自愿披露，缺失时 earnings 必须由业绩报表兜底。
 
@@ -218,7 +197,7 @@ class TestFundamentalBundleEarningsFallback(unittest.TestCase):
     def _run_bundle(self, responses):
         adapter = AkshareFundamentalAdapter()
 
-        def fake_call_df_candidates(candidates):
+        def fake_call_df_candidates(candidates, **kwargs):
             return responses.get(candidates[0][0], (None, None, []))
 
         with patch.object(
@@ -271,50 +250,6 @@ class TestFundamentalBundleEarningsFallback(unittest.TestCase):
 
         self.assertEqual(result["earnings"].get("forecast_summary"), "预增")
         self.assertIn("earnings_forecast:stock_yjyg_em", result["source_chain"])
-
-
-class TestCallDfCandidatesForStock(unittest.TestCase):
-    def test_keeps_trying_until_a_candidate_contains_the_stock(self) -> None:
-        """全市场表命中不等于这只票命中——不能在第一个非空表处就停下。"""
-        adapter = AkshareFundamentalAdapter()
-        other_stock_df = pd.DataFrame({"股票代码": ["000001"], "每股收益": [1.0]})
-        target_df = pd.DataFrame({"股票代码": ["600519"], "每股收益": [21.76]})
-
-        with patch.object(
-            adapter,
-            "_call_df_candidates",
-            side_effect=[
-                (other_stock_df, "stock_yjbb_em", []),
-                (target_df, "stock_yjbb_em", []),
-            ],
-        ):
-            row, source, errors = adapter._call_df_candidates_for_stock(
-                [("stock_yjbb_em", {"date": "20260630"}), ("stock_yjbb_em", {"date": "20260331"})],
-                "600519",
-            )
-
-        self.assertIsNotNone(row)
-        self.assertEqual(row["每股收益"], 21.76)
-        self.assertEqual(source, "stock_yjbb_em")
-        self.assertEqual(errors, [])
-
-    def test_returns_none_when_no_candidate_matches(self) -> None:
-        adapter = AkshareFundamentalAdapter()
-        other_stock_df = pd.DataFrame({"股票代码": ["000001"], "每股收益": [1.0]})
-
-        with patch.object(
-            adapter,
-            "_call_df_candidates",
-            side_effect=[(other_stock_df, "stock_yjbb_em", ["stock_yjbb_em:TypeError"])],
-        ):
-            row, source, errors = adapter._call_df_candidates_for_stock(
-                [("stock_yjbb_em", {"date": "20260331"})],
-                "600519",
-            )
-
-        self.assertIsNone(row)
-        self.assertIsNone(source)
-        self.assertEqual(errors, ["stock_yjbb_em:TypeError"])
 
 
 class TestDfCache(unittest.TestCase):
@@ -379,6 +314,33 @@ class TestDfCache(unittest.TestCase):
                 adapter._call_df_candidates([("stock_yjbb_em", {"date": "20260331"})])
 
         self.assertEqual(len(calls), 2)
+
+    def test_cached_market_table_is_filtered_per_stock(self) -> None:
+        """缓存键不含股票代码：缓存的必须是原始全市场表，否则第二只票会读到第一只的行。"""
+        market_df = pd.DataFrame({"股票代码": ["600519", "000001"], "每股收益": [21.76, 1.0]})
+        fake_ak = type("FakeAk", (), {})()
+        calls = []
+
+        def fake_endpoint(**kwargs):
+            calls.append(kwargs)
+            return market_df
+
+        fake_ak.stock_yjbb_em = fake_endpoint
+        candidates = [("stock_yjbb_em", {"date": "20260630"})]
+
+        with patch.dict("sys.modules", {"akshare": fake_ak}):
+            first, _, _ = AkshareFundamentalAdapter()._call_df_candidates(candidates, stock_code="600519")
+            second, _, _ = AkshareFundamentalAdapter()._call_df_candidates(candidates, stock_code="000001")
+            missing, source, errors = AkshareFundamentalAdapter()._call_df_candidates(
+                candidates, stock_code="300750"
+            )
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(first["每股收益"].tolist(), [21.76])
+        self.assertEqual(second["每股收益"].tolist(), [1.0])
+        self.assertIsNone(missing)
+        self.assertIsNone(source)
+        self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":

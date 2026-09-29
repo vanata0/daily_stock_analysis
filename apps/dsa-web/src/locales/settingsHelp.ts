@@ -1668,6 +1668,7 @@ const settingsHelpEnUS: SettingsHelpMap = {
     valueNotes: ['A local service usually responds in milliseconds; this timeout mainly prevents a stalled service from blocking analysis.'],
     impact: ['Affects how long a KPL request waits before failing.'],
     notes: ['On timeout the chain falls back to other data sources.'],
+  },
   'settings.data_source.FUTU_OPEND_HOST': {
     title: 'Futu OpenD Host',
     summary: 'Configures the Futu OpenD service address. Leave empty to disable Futu.',

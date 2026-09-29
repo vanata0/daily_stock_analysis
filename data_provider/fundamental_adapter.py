@@ -9,6 +9,7 @@ endpoint candidates. It should never raise to caller; partial data is allowed.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import threading
 import time
@@ -144,11 +145,15 @@ def _extract_cash_dividend_per_share(row: pd.Series) -> Optional[float]:
     return _parse_dividend_plan_to_per_share(plan_text)
 
 
-def _filter_rows_by_code(df: pd.DataFrame, stock_code: str) -> pd.DataFrame:
+def _filter_rows_by_code(
+    df: pd.DataFrame, stock_code: str, *, require_code: bool = False,
+) -> pd.DataFrame:
     if df is None or df.empty:
         return pd.DataFrame()
     code_cols = [c for c in df.columns if any(k in str(c) for k in ("代码", "股票代码", "证券代码", "symbol", "ts_code"))]
     if not code_cols:
+        if require_code:
+            raise ValueError("Market-wide result is missing a stock code column")
         return df
 
     target = _normalize_code(stock_code)
@@ -163,9 +168,48 @@ def _filter_rows_by_code(df: pd.DataFrame, stock_code: str) -> pd.DataFrame:
     return pd.DataFrame()
 
 
+def _recent_report_dates(now: Optional[datetime] = None) -> List[str]:
+    """Bound report-period fallback to the two most recently completed quarters."""
+    now = now or datetime.now()
+    quarter_start = datetime(now.year, (now.month - 1) // 3 * 3 + 1, 1)
+    dates = []
+    for _ in range(2):
+        end = quarter_start - timedelta(days=1)
+        dates.append(end.strftime("%Y%m%d"))
+        quarter_start = datetime(end.year, (end.month - 1) // 3 * 3 + 1, 1)
+    return dates
+
+
 def _normalize_report_date(value: Any) -> Optional[str]:
     parsed = _safe_datetime(value)
     return parsed.date().isoformat() if parsed else None
+
+
+def _earnings_forecast_summary(row: pd.Series) -> str:
+    """Read disclosure text by exact column, never an announcement date/rate."""
+    for column in ("业绩变动", "业绩变动原因", "预告类型", "预告", "摘要"):
+        value = row.get(column)
+        if isinstance(value, str) and value.strip().lower() not in ("", "-", "nan", "none", "nat", "<na>"):
+            return value.strip()[:200]
+    return ""
+
+
+def _earnings_quick_summary(row: pd.Series) -> str:
+    """Summarize AkShare's numeric quick-report columns, excluding metadata."""
+    fields = (
+        ("营业收入-营业收入", "营业收入", "元"),
+        ("营业收入-同比增长", "营收同比", "%"),
+        ("净利润-净利润", "净利润", "元"),
+        ("净利润-同比增长", "净利润同比", "%"),
+        ("每股收益", "每股收益", "元"),
+        ("净资产收益率", "净资产收益率", "%"),
+    )
+    parts = []
+    for column, label, unit in fields:
+        value = _safe_float(row.get(column))
+        if value is not None and math.isfinite(value):
+            parts.append(f"{label}{value:.12g}{unit}")
+    return "；".join(parts)[:200]
 
 
 def _build_dividend_payload(
@@ -238,39 +282,6 @@ def _build_dividend_payload(
         "coverage": "cash_dividend_pre_tax",
         "as_of": now_date.isoformat(),
     }
-
-
-def _prefixed_symbol(stock_code: str) -> str:
-    """把 6 位 A 股代码转成带交易所前缀的 symbol（sh600519 / sz000001 / bj830799）。
-
-    复用 akshare_fetcher 里已有的转换规则，避免两处各写一份前缀判定。延迟导入是
-    因为 akshare_fetcher 在模块级就拉起了 akshare 及其依赖链。
-    """
-    from data_provider.akshare_fetcher import _to_sina_tx_symbol
-
-    return _to_sina_tx_symbol(_normalize_code(stock_code))
-
-
-def _recent_report_periods(count: int = 2, now: Optional[datetime] = None) -> List[str]:
-    """返回最近若干个报告期（YYYYMMDD，由新到旧）。
-
-    AkShare 的 stock_yjyg_em / stock_yjbb_em / stock_yjkb_em / stock_gdfx_top_10_em
-    都按报告期拉全市场表，签名里只有 ``date``，不接受个股代码。不显式传 ``date``
-    就会退化成接口自带的默认值（2020Q1 / 2021Q4），永远取不到当期数据。
-
-    逐个回退而不是只取最近一期：季报披露有滞后，报告期末刚过时当期表可能还是空的。
-    回退深度保持在 2 期——每次回退都是一次全市场表拉取（秒级），而更早的报告期对
-    当期结论已无参考价值，继续往前翻只会吃满 fundamental 的抓取预算。
-    """
-    ref = now or datetime.now()
-    quarter_ends = ((3, 31), (6, 30), (9, 30), (12, 31))
-    candidates = [
-        datetime(year, month, day)
-        for year in (ref.year, ref.year - 1, ref.year - 2)
-        for month, day in quarter_ends
-    ]
-    reached = sorted((c for c in candidates if c <= ref), reverse=True)
-    return [c.strftime("%Y%m%d") for c in reached[:count]]
 
 
 def _extract_latest_row(df: pd.DataFrame, stock_code: str) -> Optional[pd.Series]:
@@ -351,6 +362,8 @@ class AkshareFundamentalAdapter:
     def _call_df_candidates(
         self,
         candidates: List[Tuple[str, Dict[str, Any]]],
+        *,
+        stock_code: Optional[str] = None,
     ) -> Tuple[Optional[pd.DataFrame], Optional[str], List[str]]:
         errors: List[str] = []
         try:
@@ -362,42 +375,26 @@ class AkshareFundamentalAdapter:
             fn = getattr(ak, func_name, None)
             if fn is None:
                 continue
+            # 缓存存的是接口原始返回（全市场表），按股票筛行必须在读出之后做：
+            # 缓存键不含 stock_code，先筛后存会让下一只票读到上一只票的筛选结果。
             cache_key = self._df_cache_key(func_name, kwargs)
-            cached = self._df_cache_get(cache_key)
-            if cached is not None:
-                return cached, func_name, errors
+            df = self._df_cache_get(cache_key)
             try:
-                df = fn(**kwargs)
-                if isinstance(df, pd.Series):
-                    df = df.to_frame().T
+                if df is None:
+                    df = fn(**kwargs)
+                    if isinstance(df, pd.Series):
+                        df = df.to_frame().T
+                    if isinstance(df, pd.DataFrame) and not df.empty:
+                        self._df_cache_put(cache_key, df)
+                if isinstance(df, pd.DataFrame) and not df.empty and stock_code is not None:
+                    # Market-wide endpoints must contain the requested stock.
+                    # A nonempty table for other stocks must not stop fallback.
+                    df = _filter_rows_by_code(df, stock_code, require_code=True)
                 if isinstance(df, pd.DataFrame) and not df.empty:
-                    self._df_cache_put(cache_key, df)
                     return df, func_name, errors
             except Exception as exc:
                 errors.append(f"{func_name}:{type(exc).__name__}")
                 continue
-        return None, None, errors
-
-    def _call_df_candidates_for_stock(
-        self,
-        candidates: List[Tuple[str, Dict[str, Any]]],
-        stock_code: str,
-    ) -> Tuple[Optional[pd.Series], Optional[str], List[str]]:
-        """逐个尝试候选，直到某个候选的结果里真的能提取出这只票。
-
-        与 :meth:`_call_df_candidates` 的区别：后者在第一个非空 DataFrame 处就停下。
-        对「按报告期拉全市场表」的接口来说，拿到表不等于表里有这只票——报告期不对
-        或该公司当期没披露时，后面本可命中的候选就永远跑不到了。
-        """
-        errors: List[str] = []
-        for candidate in candidates:
-            df, source, candidate_errors = self._call_df_candidates([candidate])
-            errors.extend(candidate_errors)
-            if df is None:
-                continue
-            row = _extract_latest_row(df, stock_code)
-            if row is not None:
-                return row, source, errors
         return None, None, errors
 
     def get_fundamental_bundle(self, stock_code: str) -> Dict[str, Any]:
@@ -412,6 +409,14 @@ class AkshareFundamentalAdapter:
             "source_chain": [],
             "errors": [],
         }
+
+        # Reuse the provider's market mapping after package initialization;
+        # importing it at module scope would cycle through data_provider.base.
+        from .akshare_fetcher import _to_sina_tx_symbol
+
+        shareholder_symbol = _to_sina_tx_symbol(stock_code)
+        stock_code = _normalize_code(stock_code)
+        report_dates = _recent_report_dates()
 
         # Financial indicators
         fin_df, fin_source, fin_errors = self._call_df_candidates([
@@ -450,19 +455,18 @@ class AkshareFundamentalAdapter:
                     result["earnings"]["financial_report"] = financial_report_payload
                 result["source_chain"].append(f"growth:{fin_source}")
 
-        report_periods = _recent_report_periods()
-
         # Earnings report (业绩报表) —— earnings 的主源。
         #
         # 业绩预告 / 快报是自愿披露，很多公司本来就没有（茅台即是），把它们放在前面
         # 会让 earnings 对这类公司长期为空，进而把整个基本面判成 partial。业绩报表是
-        # 强制披露且字段结构化，命中率和信息量都更高，因此先取它；只有它没命中时才
-        # 回退到预告 / 快报——这三路每路都是一次全市场表拉取，全跑一遍会吃满预算。
-        report_row, report_source, report_errors = self._call_df_candidates_for_stock(
-            [("stock_yjbb_em", {"date": period}) for period in report_periods],
-            stock_code,
-        )
+        # 强制披露且字段结构化，命中率和信息量都更高，因此先取它；只有 earnings 仍为空
+        # 时才去拉预告 / 快报——每路都是按报告期的全市场表拉取，全跑一遍会吃满预算。
+        report_df, report_source, report_errors = self._call_df_candidates([
+            ("stock_yjbb_em", {"date": report_date})
+            for report_date in report_dates
+        ], stock_code=stock_code)
         result["errors"].extend(report_errors)
+        report_row = _extract_latest_row(report_df, stock_code) if report_df is not None else None
         if report_row is not None:
             report_payload = {
                 "eps": _safe_float(_pick_by_keywords(report_row, ["每股收益"])),
@@ -489,30 +493,34 @@ class AkshareFundamentalAdapter:
                     result["source_chain"].append(f"earnings_report:{report_source}")
 
         if not result["earnings"]:
+            # 预告（文字）与快报（数值）信息互补，业绩报表缺失时两路都取。
             # Earnings forecast
-            forecast_row, forecast_source, forecast_errors = self._call_df_candidates_for_stock(
-                [("stock_yjyg_em", {"date": period}) for period in report_periods],
-                stock_code,
-            )
+            forecast_df, forecast_source, forecast_errors = self._call_df_candidates([
+                ("stock_yjyg_em", {"date": report_date})
+                for report_date in report_dates
+            ], stock_code=stock_code)
             result["errors"].extend(forecast_errors)
-            if forecast_row is not None:
-                result["earnings"]["forecast_summary"] = _safe_str(
-                    _pick_by_keywords(forecast_row, ["预告", "业绩变动", "内容", "摘要", "公告"])
-                )[:200]
-                result["source_chain"].append(f"earnings_forecast:{forecast_source}")
+            if forecast_df is not None:
+                row = _extract_latest_row(forecast_df, stock_code)
+                if row is not None:
+                    summary = _earnings_forecast_summary(row)
+                    if summary:
+                        result["earnings"]["forecast_summary"] = summary
+                        result["source_chain"].append(f"earnings_forecast:{forecast_source}")
 
-        if not result["earnings"]:
             # Earnings quick report
-            quick_row, quick_source, quick_errors = self._call_df_candidates_for_stock(
-                [("stock_yjkb_em", {"date": period}) for period in report_periods],
-                stock_code,
-            )
+            quick_df, quick_source, quick_errors = self._call_df_candidates([
+                ("stock_yjkb_em", {"date": report_date})
+                for report_date in report_dates
+            ], stock_code=stock_code)
             result["errors"].extend(quick_errors)
-            if quick_row is not None:
-                result["earnings"]["quick_report_summary"] = _safe_str(
-                    _pick_by_keywords(quick_row, ["快报", "摘要", "公告", "说明"])
-                )[:200]
-                result["source_chain"].append(f"earnings_quick:{quick_source}")
+            if quick_df is not None:
+                row = _extract_latest_row(quick_df, stock_code)
+                if row is not None:
+                    summary = _earnings_quick_summary(row)
+                    if summary:
+                        result["earnings"]["quick_report_summary"] = summary
+                        result["source_chain"].append(f"earnings_quick:{quick_source}")
 
         # Dividend details (cash dividend, pre-tax)
         dividend_df, dividend_source, dividend_errors = self._call_df_candidates([
@@ -529,9 +537,11 @@ class AkshareFundamentalAdapter:
 
         # Institution / top shareholders
         inst_df, inst_source, inst_errors = self._call_df_candidates([
-            ("stock_institute_hold", {}),
-            ("stock_institute_recommend", {}),
-        ])
+            ("stock_institute_hold", {
+                "symbol": f"{report_date[:4]}{int(report_date[4:6]) // 3}",
+            })
+            for report_date in report_dates
+        ], stock_code=stock_code)
         result["errors"].extend(inst_errors)
         if inst_df is not None:
             row = _extract_latest_row(inst_df, stock_code)
@@ -540,22 +550,17 @@ class AkshareFundamentalAdapter:
                 result["institution"]["institution_holding_change"] = inst_change
                 result["source_chain"].append(f"institution:{inst_source}")
 
-        # stock_gdfx_top_10_em 要的是带交易所前缀的 symbol（sh600519），传裸 6 位码会
-        # KeyError('sdgd')；它同样按报告期取数，date 缺省会停在 2021H1。
-        top10_candidates: List[Tuple[str, Dict[str, Any]]] = [
-            ("stock_gdfx_top_10_em", {"symbol": _prefixed_symbol(stock_code), "date": period})
-            for period in report_periods
-        ]
-        top10_candidates.append(("stock_zh_a_gdhs_detail_em", {"symbol": _normalize_code(stock_code)}))
-        top10_row, top10_source, top10_errors = self._call_df_candidates_for_stock(
-            top10_candidates,
-            stock_code,
-        )
+        top10_df, top10_source, top10_errors = self._call_df_candidates([
+            ("stock_gdfx_top_10_em", {"symbol": shareholder_symbol, "date": report_date})
+            for report_date in report_dates
+        ])
         result["errors"].extend(top10_errors)
-        if top10_row is not None:
-            holder_change = _safe_float(_pick_by_keywords(top10_row, ["增减", "变化", "持股变化", "变动"]))
-            result["institution"]["top10_holder_change"] = holder_change
-            result["source_chain"].append(f"top10:{top10_source}")
+        if top10_df is not None:
+            row = _extract_latest_row(top10_df, stock_code)
+            if row is not None:
+                holder_change = _safe_float(_pick_by_keywords(row, ["增减", "变化", "持股变化", "变动"]))
+                result["institution"]["top10_holder_change"] = holder_change
+                result["source_chain"].append(f"top10:{top10_source}")
 
         self._merge_bundle_kpl(stock_code, result)
 

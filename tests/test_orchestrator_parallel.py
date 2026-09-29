@@ -335,6 +335,31 @@ class TestExecutePipelineParallel(unittest.TestCase):
         self.assertFalse(result.success)
         self.assertIn("technical", result.error or "")
         decision.run.assert_not_called()
+        self.assertEqual(
+            [(item["stage_name"], item["status"]) for item in result.stage_trajectories],
+            [("technical", "failed")],
+        )
+
+    def test_budget_skip_before_intel_records_stage_trajectories(self):
+        """The sequential path must keep the same stage-trajectory contract as the generic loop."""
+        orch = self._make_pipeline_orch(mode="standard")
+        orch._get_timeout_seconds = lambda: 10  # below the 15s per-stage minimum
+
+        technical = _make_agent("technical")
+        intel = _make_agent("intel")
+        decision = _make_agent("decision")
+
+        orch._build_agent_chain.return_value = [technical, intel, decision]
+        orch._execute_pipeline(_make_ctx())
+
+        intel.run.assert_not_called()
+        orch._build_budget_skip_result.assert_called_once()
+        trajectories = orch._build_budget_skip_result.call_args.kwargs["stage_trajectories"]
+        self.assertEqual(
+            [(item["stage_name"], item["status"]) for item in trajectories],
+            [("technical", "completed"), ("intel", "skipped")],
+        )
+        self.assertEqual(trajectories[1]["failure_reason"], "budget_skip")
 
     def test_quick_mode_is_not_parallelised(self):
         """quick mode (technical → decision) must not trigger the parallel path."""

@@ -394,7 +394,9 @@ class AkshareFundamentalAdapter:
         candidates: List[Tuple[str, Dict[str, Any]]],
         *,
         stock_code: Optional[str] = None,
+        use_cache: bool = True,
     ) -> Tuple[Optional[pd.DataFrame], Optional[str], List[str]]:
+        """``use_cache=False`` 用于盘中实时变化的数据（如资金流），每次都直连接口。"""
         errors: List[str] = []
         try:
             import akshare as ak
@@ -408,13 +410,13 @@ class AkshareFundamentalAdapter:
             # 缓存存的是接口原始返回（全市场表），按股票筛行必须在读出之后做：
             # 缓存键不含 stock_code，先筛后存会让下一只票读到上一只票的筛选结果。
             cache_key = self._df_cache_key(func_name, kwargs)
-            df = self._df_cache_get(cache_key)
+            df = self._df_cache_get(cache_key) if use_cache else None
             try:
                 if df is None:
                     df = fn(**kwargs)
                     if isinstance(df, pd.Series):
                         df = df.to_frame().T
-                    if isinstance(df, pd.DataFrame) and not df.empty:
+                    if use_cache and isinstance(df, pd.DataFrame) and not df.empty:
                         self._df_cache_put(cache_key, df)
                 if isinstance(df, pd.DataFrame) and not df.empty and stock_code is not None:
                     # Market-wide endpoints must contain the requested stock.
@@ -753,6 +755,7 @@ class AkshareFundamentalAdapter:
 
         Individual stock flow: KPL → Mairuiapi → AkShare East-Finance (fallback).
         Sector rankings: AkShare only.
+        资金流盘中实时变化，AkShare 两路都绕过进程级 DataFrame 缓存。
         """
         result: Dict[str, Any] = {
             "status": "not_supported",
@@ -786,7 +789,7 @@ class AkshareFundamentalAdapter:
             code = _normalize_code(stock_code)
             stock_df, stock_source, stock_errors = self._call_df_candidates([
                 ("stock_individual_fund_flow", {"stock": code, "market": market}),
-            ])
+            ], use_cache=False)
             result["errors"].extend(stock_errors)
             if stock_df is not None and "日期" in stock_df:
                 dates = pd.to_datetime(stock_df["日期"], errors="coerce")
@@ -803,7 +806,7 @@ class AkshareFundamentalAdapter:
 
         sector_df, sector_source, sector_errors = self._call_df_candidates([
             ("stock_sector_fund_flow_rank", {}),
-        ])
+        ], use_cache=False)
         result["errors"].extend(sector_errors)
         if sector_df is not None:
             name_col = next((c for c in sector_df.columns if any(k in str(c) for k in ("板块", "行业", "名称", "name"))), None)

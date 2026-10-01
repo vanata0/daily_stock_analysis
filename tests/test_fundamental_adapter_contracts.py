@@ -208,9 +208,7 @@ def test_capital_flow_real_akshare_missing_sector_amounts_reach_manager_and_agen
     assert tool_result["status"] == "ok"
     assert tool_result["main_net_inflow"] == 20
     assert tool_result["errors"] == []
-    # 本仓库的 adapter 有进程级 (接口, 参数) TTL 缓存，manager 与 Agent 工具的第二次
-    # 同参查询直接命中缓存，因此只有一次 HTTP 请求；契约关注的是证券代码 secid 正确。
-    assert [value for kind, value in calls if kind == "stock"] == ["1.600519"]
+    assert [value for kind, value in calls if kind == "stock"] == ["1.600519", "1.600519"]
     assert any(kind == "sector" for kind, _ in calls)
 
 

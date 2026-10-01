@@ -342,6 +342,34 @@ class TestDfCache(unittest.TestCase):
         self.assertIsNone(source)
         self.assertEqual(errors, [])
 
+    def test_capital_flow_bypasses_cache(self) -> None:
+        """资金流盘中实时变化：个股与板块两路每次都直连接口，也不写入缓存。"""
+        fake_ak = type("FakeAk", (), {})()
+        calls = []
+
+        def individual(**kwargs):
+            calls.append("stock")
+            return pd.DataFrame({"日期": ["2026-09-30"], "主力净流入-净额": [float(len(calls))]})
+
+        def sector_rank(**kwargs):
+            calls.append("sector")
+            return pd.DataFrame({"名称": ["行业A"], "今日主力净流入-净额": [100.0]})
+
+        fake_ak.stock_individual_fund_flow = individual
+        fake_ak.stock_sector_fund_flow_rank = sector_rank
+        adapter = AkshareFundamentalAdapter()
+
+        with patch.dict("sys.modules", {"akshare": fake_ak}), \
+                patch.object(AkshareFundamentalAdapter, "_get_capital_flow_kpl", return_value=None), \
+                patch.object(AkshareFundamentalAdapter, "_get_capital_flow_mairui", return_value=None):
+            first = adapter.get_capital_flow("600519")
+            second = adapter.get_capital_flow("600519")
+
+        self.assertEqual(calls, ["stock", "sector", "stock", "sector"])
+        self.assertEqual(first["stock_flow"]["main_net_inflow"], 1.0)
+        self.assertEqual(second["stock_flow"]["main_net_inflow"], 3.0)
+        self.assertEqual(AkshareFundamentalAdapter._df_cache, {})
+
 
 if __name__ == "__main__":
     unittest.main()

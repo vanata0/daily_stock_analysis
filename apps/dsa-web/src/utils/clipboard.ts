@@ -1,47 +1,86 @@
 /**
- * 跨上下文剪贴板写入工具
+ * Copy plain text to the system clipboard with a legacy DOM fallback.
  *
- * navigator.clipboard 仅在 HTTPS 或 localhost 环境下可用。
- * 通过 IP 地址访问的 HTTP 页面（非 localhost）中，navigator.clipboard 为
- * undefined，导致复制静默失败。
- *
- * 该工具先尝试现代 API，失败时降级到 execCommand('copy') 的兼容实现。
+ * `navigator.clipboard` is undefined on plain HTTP origins (for example LAN
+ * self-hosted deployments such as `http://192.168.x.x:8000`) and may reject
+ * under restrictive permissions. Falling back to an offscreen readonly
+ * `<textarea>` + `document.execCommand('copy')` keeps copy actions working
+ * consistently across HTTPS, LAN HTTP, and embedded WebViews.
  */
-export async function copyToClipboard(text: string): Promise<boolean> {
-  // 现代路径：Clipboard API（HTTPS / localhost）
-  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+export interface CopyTextToClipboardOptions {
+  /**
+   * Optional guard checked right before falling back to DOM-based
+   * `document.execCommand('copy')`. Returning `false` aborts the fallback so a
+   * superseded or unmounted async `navigator.clipboard.writeText` rejection
+   * cannot steal focus or clobber a newer clipboard write.
+   */
+  shouldFallback?: () => boolean;
+}
+
+let latestClipboardAttemptId = 0;
+
+export async function copyTextToClipboard(
+  text: string,
+  options?: CopyTextToClipboardOptions,
+): Promise<boolean> {
+  const attemptId = ++latestClipboardAttemptId;
+
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(text);
       return true;
     } catch {
-      // 权限被拒绝或其他错误时继续降级
+      // Fall through to legacy execCommand copy unless a newer attempt or caller invalidated it.
     }
   }
 
-  // 降级路径：execCommand（适用于 HTTP + IP 地址等非安全上下文）
+  if (
+    attemptId !== latestClipboardAttemptId ||
+    (options?.shouldFallback && !options.shouldFallback())
+  ) {
+    return false;
+  }
+
+  if (typeof document === 'undefined' || !document.body) {
+    return false;
+  }
+
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '0';
+  textarea.style.left = '-9999px';
+  textarea.style.opacity = '0';
+
+  const selection = document.getSelection?.();
+  const savedRanges =
+    selection && selection.rangeCount > 0
+      ? Array.from({ length: selection.rangeCount }, (_, index) =>
+          selection.getRangeAt(index).cloneRange(),
+        )
+      : [];
+  const previousActiveElement =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+  document.body.appendChild(textarea);
+
   try {
-    const textarea = document.createElement('textarea');
-    textarea.value = text;
-    // 避免页面跳动
-    textarea.style.position = 'fixed';
-    textarea.style.top = '0';
-    textarea.style.left = '0';
-    textarea.style.width = '1px';
-    textarea.style.height = '1px';
-    textarea.style.padding = '0';
-    textarea.style.border = 'none';
-    textarea.style.outline = 'none';
-    textarea.style.boxShadow = 'none';
-    textarea.style.background = 'transparent';
-    textarea.style.opacity = '0';
-    textarea.style.pointerEvents = 'none';
-    document.body.appendChild(textarea);
-    textarea.focus();
+    textarea.focus({ preventScroll: true });
     textarea.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(textarea);
-    return ok;
+    textarea.setSelectionRange(0, text.length);
+    if (typeof document.execCommand !== 'function') {
+      return false;
+    }
+    return Boolean(document.execCommand('copy'));
   } catch {
     return false;
+  } finally {
+    document.body.removeChild(textarea);
+    if (selection) {
+      selection.removeAllRanges();
+      savedRanges.forEach((range) => selection.addRange(range));
+    }
+    previousActiveElement?.focus({ preventScroll: true });
   }
 }

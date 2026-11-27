@@ -611,6 +611,47 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         self.assertNotIn("key-b", rendered)
         session_cls.assert_not_called()
 
+    def test_channel_test_sends_saved_extra_headers_to_base_and_capability_calls(self) -> None:
+        """Gateways such as OpenCode reject requests without their session header."""
+        self._rewrite_env(
+            "STOCK_LIST=600519,000001",
+            "LLM_CHANNELS=opencode",
+            'LLM_OPENCODE_EXTRA_HEADERS={"x-opencode-session":"sess-1"}',
+        )
+        sent_headers: List[Any] = []
+
+        def fake_completion(**kwargs: Any) -> Any:
+            sent_headers.append(kwargs.get("extra_headers"))
+            return self._mock_completion_response('{"status":"ok"}')
+
+        with patch("litellm.completion", side_effect=fake_completion):
+            result = self.service.test_llm_channel(
+                name="opencode",
+                protocol="openai",
+                base_url="https://opencode.example/v1",
+                api_key="sk-test-value",
+                models=["deepseek-v4.1-flash"],
+                capability_checks=["json"],
+            )
+
+        self.assertTrue(result["success"])
+        self.assertEqual(sent_headers, [{"x-opencode-session": "sess-1"}] * 2)
+
+    def test_channel_test_ignores_invalid_saved_extra_headers(self) -> None:
+        self._rewrite_env("LLM_CHANNELS=opencode", "LLM_OPENCODE_EXTRA_HEADERS=not-json")
+
+        with patch("litellm.completion", return_value=self._mock_completion_response("OK")) as completion:
+            result = self.service.test_llm_channel(
+                name="opencode",
+                protocol="openai",
+                base_url="https://opencode.example/v1",
+                api_key="sk-test-value",
+                models=["deepseek-v4.1-flash"],
+            )
+
+        self.assertTrue(result["success"])
+        self.assertNotIn("extra_headers", completion.call_args.kwargs)
+
     def test_hermes_unsupported_capabilities_are_skipped_without_probe(self) -> None:
         no_proxy_calls: List[Dict[str, Any]] = []
         completion_models: List[str] = []

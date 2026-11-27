@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import functools
 import io
 import logging
 import json
@@ -12,6 +13,7 @@ import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urlparse, urlunparse
 
@@ -831,6 +833,22 @@ class SystemConfigService:
             reload_now=reload_now,
         )
 
+    def _load_saved_channel_extra_headers(self, channel_name: str) -> Optional[Dict[str, Any]]:
+        """Saved ``LLM_<NAME>_EXTRA_HEADERS``, parsed the same way as the runtime channel loader.
+
+        The Web channel editor has no headers field, so the saved value is the only source.
+        """
+        key = f"LLM_{channel_name.upper()}_EXTRA_HEADERS"
+        raw = (self._manager.read_config_map().get(key) or "").strip()
+        if not raw:
+            return None
+        try:
+            headers = json.loads(raw)
+        except json.JSONDecodeError:
+            logger.warning("%s is not valid JSON; channel test sends no extra headers", key)
+            return None
+        return headers if isinstance(headers, dict) else None
+
     def _resolve_hermes_saved_secret(
         self,
         *,
@@ -1419,6 +1437,10 @@ class SystemConfigService:
             call_kwargs["api_key"] = selected_api_key
         if base_url.strip():
             call_kwargs["api_base"] = base_url.strip()
+        # Hermes rejects EXTRA_HEADERS by contract, so only regular channels carry them.
+        extra_headers = None if is_reserved_hermes_name(channel_name) else self._load_saved_channel_extra_headers(channel_name)
+        if extra_headers:
+            call_kwargs["extra_headers"] = extra_headers
         call_kwargs = apply_litellm_generation_params(
             call_kwargs,
             wire_model,
@@ -1512,7 +1534,12 @@ class SystemConfigService:
                 )
             elif requested_capabilities:
                 capability_results = self._run_llm_capability_checks(
-                    litellm_module=litellm,
+                    # Capability probes only call .completion(); bind the channel headers there.
+                    litellm_module=(
+                        SimpleNamespace(completion=functools.partial(litellm.completion, extra_headers=extra_headers))
+                        if extra_headers
+                        else litellm
+                    ),
                     resolved_model=wire_model,
                     selected_api_key=selected_api_key,
                     base_url=base_url,

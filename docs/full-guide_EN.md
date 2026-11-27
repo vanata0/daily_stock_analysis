@@ -358,6 +358,10 @@ For the notification baseline, diagnostics, and deployment notes, see [Notificat
 | `SEARXNG_PUBLIC_INSTANCES_ENABLED` | Auto-discover public SearXNG instances from `searx.space` when `SEARXNG_BASE_URLS` is empty (default `false`). Public instances are commonly rate-limited or do not return JSON, so enabling this can add 30-60s per run and still yield no news | Optional |
 
 > Anspire remains optional. Search providers are tried in this order when configured and available: Bocha → Tavily → Brave → SerpAPI → Anspire → MiniMax → SearXNG. Anspire also works when it is the only configured provider.
+>
+> For A-share stock news (`search_stock_news`, shared by the Agent news tool and the post-analysis save), KPL stock flashes are tried first when KPL is enabled (looked up by code, with publish dates); a direct-hit result returns immediately, otherwise the general providers above fill in. HK/US stocks and topic searches such as the market review are unchanged.
+>
+> When a provider explicitly rejects an API key (Bocha/Anspire HTTP 401/403, Tavily invalid key or exhausted plan), that key is suspended for 1 hour instead of being retried on every search; a provider whose keys are all suspended is skipped until the cooldown ends. Transient errors (timeouts, 5xx, 429) keep the existing error-count rotation.
 
 > Behavior note: Search and social sentiment are optional enhancement services. If either service fails to initialize, the system logs a warning and degrades gracefully by skipping that stage without blocking the core analysis flow.
 

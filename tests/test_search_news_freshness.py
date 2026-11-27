@@ -2811,6 +2811,8 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
             self.assertIsNone(CJK_RE.search(msg), f"Unexpected CJK text in Bocha 403 log: {msg}")
         self.assertTrue(any("Insufficient balance/quota" in r.getMessage() for r in cap_403.records))
 
+        # The 403 benched that key, so the JSON path needs a provider with a fresh key.
+        provider = BochaSearchProvider(["dummy_key"])
         bad_json_response = SimpleNamespace(
             status_code=200,
             headers={"content-type": "application/json"},

@@ -9,7 +9,7 @@
 import importlib.util
 import sys
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 from tests.litellm_stub import ensure_litellm_stub
 
@@ -179,6 +179,51 @@ class TestKplProviderGuards(unittest.TestCase):
             "q", max_results=5, stock_code="600519", dimension="announcements")
         self.assertFalse(r.success)
         self.assertIsNotNone(r.error_message)
+
+
+class TestStockNewsPrefersKpl(unittest.TestCase):
+    """A 股个股新闻先查 KPL 快讯（按代码取、自带日期），不够再走通用引擎。"""
+
+    def _service(self, kpl_payload):
+        service = SearchService(
+            tavily_keys=["tavily-test-key"],
+            searxng_public_instances_enabled=False,
+            news_max_age_days=7,
+            news_strategy_profile="medium",
+        )
+        # 本地 .env 打开 KPL_ENABLED 时服务会自建 KPL provider，这里统一替换成桩。
+        service._providers = [p for p in service._providers if not isinstance(p, KplSearchProvider)]
+        kpl = _provider(kpl_payload)
+        service._providers.append(kpl)  # 故意放在最后：顺序必须由代码决定，而不是注册位置
+        tavily = next(p for p in service._providers if p.name == "Tavily")
+        tavily.search = MagicMock(return_value=MagicMock(success=False, results=[], error_message="stub"))
+        return service, kpl, tavily
+
+    def test_a_share_served_by_kpl_without_web_search(self) -> None:
+        import time as _time
+        now = int(_time.time())
+        service, kpl, tavily = self._service({"items": [
+            {"type": 1, "time": now - 3600, "content": "【贵州茅台获摩根大通上调评级】目标价1800元"},
+            {"type": 1, "time": now - 7200, "content": "贵州茅台召开业绩说明会"},
+        ]})
+        r = service.search_stock_news("600519", "贵州茅台", max_results=3)
+        self.assertEqual(r.provider, "KPL")
+        self.assertTrue(r.results)
+        kpl._client.get.assert_called_once()
+        self.assertIn("/news/stock-flash-v2/600519", kpl._client.get.call_args.args[0])
+        tavily.search.assert_not_called()
+
+    def test_falls_back_to_web_search_when_kpl_has_nothing(self) -> None:
+        service, kpl, tavily = self._service({"items": []})
+        service.search_stock_news("600519", "贵州茅台", max_results=3)
+        kpl._client.get.assert_called_once()
+        tavily.search.assert_called_once()
+
+    def test_non_a_share_skips_kpl(self) -> None:
+        service, kpl, tavily = self._service({"items": []})
+        service.search_stock_news("AAPL", "Apple", max_results=3)
+        kpl._client.get.assert_not_called()
+        tavily.search.assert_called_once()
 
 
 class TestKplSearchHelpers(unittest.TestCase):

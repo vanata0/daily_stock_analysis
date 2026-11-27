@@ -270,7 +270,10 @@ class SearchResponse:
     success: bool = True
     error_message: Optional[str] = None
     search_time: float = 0.0  # 搜索耗时（秒）
-    
+    # The provider rejected the API key itself (invalid / out of quota / forbidden);
+    # retrying the same key on the next search will not help.
+    key_rejected: bool = False
+
     def mark_retrieved(self) -> None:
         """Record actual acquisition once; preserve timestamps on cached/copied results."""
         retrieved_at = datetime.now(timezone.utc).isoformat()
@@ -304,6 +307,10 @@ class BaseSearchProvider(ABC):
     # on a dimension they cannot answer.
     preference_only: bool = False
 
+    # A key the provider rejected sits out this cooldown instead of being retried
+    # on every search once the error counts reset.
+    KEY_REJECT_COOLDOWN_SECONDS: float = 3600.0
+
     def __init__(self, api_keys: List[str], name: str):
         """
         初始化搜索引擎
@@ -317,38 +324,58 @@ class BaseSearchProvider(ABC):
         self._key_cycle = cycle(api_keys) if api_keys else None
         self._key_usage: Dict[str, int] = {key: 0 for key in api_keys}
         self._key_errors: Dict[str, int] = {key: 0 for key in api_keys}
+        self._key_suspended_until: Dict[str, float] = {}
         self._state_lock = threading.RLock()
-    
+
     @property
     def name(self) -> str:
         return self._name
-    
+
     @property
     def is_available(self) -> bool:
-        """检查是否有可用的 API Key"""
-        return bool(self._api_keys)
-    
+        """检查是否有可用的 API Key（被拒绝而暂停中的 key 不算）"""
+        return bool(self._usable_keys())
+
+    def _usable_keys(self) -> List[str]:
+        now = time.time()
+        with self._state_lock:
+            return [k for k in self._api_keys if self._key_suspended_until.get(k, 0.0) <= now]
+
     def _get_next_key(self) -> Optional[str]:
         """
         获取下一个可用的 API Key（负载均衡）
-        
-        策略：轮询 + 跳过错误过多的 key
+
+        策略：轮询 + 跳过暂停中和错误过多的 key
         """
         with self._state_lock:
-            if not self._key_cycle:
+            usable = self._usable_keys()
+            if not self._key_cycle or not usable:
                 return None
-            
+
             # 最多尝试所有 key
             for _ in range(len(self._api_keys)):
                 key = next(self._key_cycle)
-                # 跳过错误次数过多的 key（超过 3 次）
-                if self._key_errors.get(key, 0) < 3:
+                # 跳过暂停中、错误次数过多（超过 3 次）的 key
+                if key in usable and self._key_errors.get(key, 0) < 3:
                     return key
-            
-            # 所有 key 都有问题，重置错误计数并返回第一个
+
+            # 可用 key 都有错误记录（偶发错误），重置计数后继续用；暂停中的 key 不参与
             logger.warning(f"[{self._name}] All API keys have error records, resetting error counts")
-            self._key_errors = {key: 0 for key in self._api_keys}
-            return self._api_keys[0] if self._api_keys else None
+            for key in usable:
+                self._key_errors[key] = 0
+            return usable[0]
+
+    def _suspend_rejected_key(self, key: str) -> None:
+        """Bench a key the provider rejected (invalid / out of quota) for the cooldown.
+
+        The provider has already logged the rejection reason in English.
+        """
+        with self._state_lock:
+            self._key_suspended_until[key] = time.time() + self.KEY_REJECT_COOLDOWN_SECONDS
+        logger.warning(
+            "[%s] API key %s... rejected by provider, suspended for %ds",
+            self._name, key[:8], int(self.KEY_REJECT_COOLDOWN_SECONDS),
+        )
     
     def _record_success(self, key: str) -> None:
         """记录成功使用"""
@@ -387,7 +414,11 @@ class BaseSearchProvider(ABC):
                 results=[],
                 provider=self._name,
                 success=False,
-                error_message=f"{self._name} 未配置 API Key"
+                error_message=(
+                    f"{self._name} 的 API Key 均被拒绝（无效或额度用尽），暂停中"
+                    if self._api_keys
+                    else f"{self._name} 未配置 API Key"
+                ),
             )
 
         start_time = time.time()
@@ -402,6 +433,8 @@ class BaseSearchProvider(ABC):
                     f"[{self._name}] Search '{query}' succeeded, "
                     f"{len(response.results)} results in {response.search_time:.2f}s"
                 )
+            elif response.key_rejected:
+                self._suspend_rejected_key(api_key)
             else:
                 self._record_error(api_key)
 
@@ -446,7 +479,11 @@ class TavilySearchProvider(BaseSearchProvider):
     
     文档：https://docs.tavily.com/
     """
-    
+
+    _KEY_REJECTED_ERRORS = frozenset({
+        "InvalidAPIKeyError", "MissingAPIKeyError", "UsageLimitExceededError", "ForbiddenError",
+    })
+
     def __init__(self, api_keys: List[str]):
         super().__init__(api_keys, "Tavily")
     
@@ -516,13 +553,15 @@ class TavilySearchProvider(BaseSearchProvider):
             # 检查是否是配额问题
             if 'rate limit' in error_msg.lower() or 'quota' in error_msg.lower():
                 error_msg = f"API 配额已用尽: {error_msg}"
-            
+
             return SearchResponse(
                 query=query,
                 results=[],
                 provider=self.name,
                 success=False,
-                error_message=error_msg
+                error_message=error_msg,
+                # tavily-python raises these for a bad key or an exhausted plan
+                key_rejected=type(e).__name__ in self._KEY_REJECTED_ERRORS,
             )
 
     def search(
@@ -535,46 +574,7 @@ class TavilySearchProvider(BaseSearchProvider):
         """执行 Tavily 搜索，可按调用方选择是否启用新闻 topic。"""
         if topic is None:
             return super().search(query, max_results=max_results, days=days)
-
-        api_key = self._get_next_key()
-        if not api_key:
-            return SearchResponse(
-                query=query,
-                results=[],
-                provider=self._name,
-                success=False,
-                error_message=f"{self._name} 未配置 API Key"
-            )
-
-        start_time = time.time()
-        try:
-            response = self._do_search(query, api_key, max_results, days=days, topic=topic)
-            response.search_time = time.time() - start_time
-
-            if response.success:
-                response.mark_retrieved()
-                self._record_success(api_key)
-                logger.info(
-                    f"[{self._name}] Search '{query}' succeeded, "
-                    f"{len(response.results)} results in {response.search_time:.2f}s"
-                )
-            else:
-                self._record_error(api_key)
-
-            return response
-
-        except Exception as e:
-            self._record_error(api_key)
-            elapsed = time.time() - start_time
-            logger.error(f"[{self._name}] Search '{query}' failed: {e}")
-            return SearchResponse(
-                query=query,
-                results=[],
-                provider=self._name,
-                success=False,
-                error_message=str(e),
-                search_time=elapsed
-            )
+        return self._execute_search(query, max_results=max_results, days=days, topic=topic)
     
     @staticmethod
     def _extract_domain(url: str) -> str:
@@ -1119,13 +1119,14 @@ class BochaSearchProvider(BaseSearchProvider):
                     log_error = error_msg
                 
                 logger.warning(f"[Bocha] Search failed: {log_error}")
-                
+
                 return SearchResponse(
                     query=query,
                     results=[],
                     provider=self.name,
                     success=False,
-                    error_message=error_msg
+                    error_message=error_msg,
+                    key_rejected=response.status_code in (401, 403),
                 )
             
             # 解析响应
@@ -1306,13 +1307,14 @@ class AnspireSearchProvider(BaseSearchProvider):
                     log_error = error_msg
                 
                 logger.warning(f"[Anspire] Search failed: {log_error}")
-                
+
                 return SearchResponse(
                     query=query,
                     results=[],
                     provider=self.name,
                     success=False,
-                    error_message=error_msg
+                    error_message=error_msg,
+                    key_rejected=response.status_code in (401, 403),
                 )
             
             # 解析响应
@@ -4592,18 +4594,30 @@ class SearchService:
             )
             return cached
 
+        # A 股先查 KPL 个股快讯：按代码取结构化数据、自带发布日期，相关性远高于
+        # 通用网页检索；不够再按注册顺序走通用引擎。KPL 仍是 preference_only，
+        # 其它检索入口不会把它当通用引擎轮询。
+        providers: List[BaseSearchProvider] = []
+        if _normalize_kpl_stock_code(stock_code):
+            providers.extend(p for p in self._providers if isinstance(p, KplSearchProvider))
+        for provider in self._providers:
+            if not getattr(provider, "preference_only", False):
+                providers.append(provider)
+
         try:
             # 依次尝试各个搜索引擎（若过滤后为空，继续尝试下一引擎）
             had_provider_success = False
             best_ranked_response: Optional[SearchResponse] = None
             best_ranked_stats: Optional[Dict[str, int]] = None
-            for provider in self._providers:
+            for provider in providers:
                 raise_if_stock_cancelled()
-                if not provider.is_available or getattr(provider, "preference_only", False):
+                if not provider.is_available:
                     continue
 
                 search_kwargs: Dict[str, Any] = {}
-                if isinstance(provider, TavilySearchProvider):
+                if isinstance(provider, KplSearchProvider):
+                    search_kwargs.update(stock_code=stock_code, dimension="latest_news")
+                elif isinstance(provider, TavilySearchProvider):
                     search_kwargs["topic"] = "news"
                 elif isinstance(provider, BraveSearchProvider):
                     search_kwargs.update(
